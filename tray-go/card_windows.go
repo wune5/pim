@@ -337,11 +337,11 @@ func paintCard(hwnd uintptr) {
 	procSelectObject.Call(dc, op2)
 	drawTextC(dc, fontBody, "清除", br, clBtnText)
 
-	// 消息列表(最新在上)
+	// 消息列表(最新在上); 时间列 68px 完整显示 HH:MM:SS
 	for i, m := range recent {
 		y := int32(cardHeadH) + int32(i)*cardRowH
-		drawText(dc, fontTitle, rowTitle(m), 16, y+6, w-80, 20, clTitle)
-		drawText(dc, fontBody, rowTime(m.TS), w-62, y+8, 50, 18, clTime)
+		drawText(dc, fontTitle, rowTitle(m), 16, y+6, w-96, 20, clTitle)
+		drawText(dc, fontBody, rowTime(m.TS), w-80, y+8, 68, 18, clTime)
 		drawText(dc, fontBody, m.Body, 16, y+30, w-32, 18, clBody)
 	}
 
@@ -382,7 +382,7 @@ func rowTitle(m Message) string {
 	return "新消息"
 }
 
-// rowTime 提取时间部分("11-27 11:02:15" → "11:02:15")
+// rowTime 提取时间部分("11-30 09:44:47" → "09:44:47", 含秒)
 func rowTime(ts string) string {
 	if i := strings.Index(ts, " "); i >= 0 {
 		return ts[i+1:]

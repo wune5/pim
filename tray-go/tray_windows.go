@@ -103,6 +103,9 @@ func trayWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		case wmLButtonUp:
 			cardToggle()
 		case wmRButtonUp:
+			// 卡片恰好占据菜单(TPM_BOTTOMALIGN 在光标上方)的弹出区域,
+			// 不先收起会盖住菜单, 看起来像"右键没反应"
+			cardHide()
 			showTrayMenu(hwnd)
 		}
 		return 0
