@@ -87,15 +87,11 @@ func cardToggle() {
 	}
 }
 
-// cardShow 在托盘图标上方弹出卡片(仅当有未读时)
+// cardShow 在托盘图标上方弹出卡片(替代 tooltip, 有无未读都弹)
 func cardShow(anchor point) {
 	st.mu.Lock()
-	unread := st.unread
 	recent := append([]Message{}, st.recent...)
 	st.mu.Unlock()
-	if unread == 0 || len(recent) == 0 {
-		return // 无未读不弹, 与 QQ 行为一致
-	}
 	if len(recent) > cardMaxRows {
 		recent = recent[:cardMaxRows]
 	}
@@ -327,9 +323,12 @@ func paintCard(hwnd uintptr) {
 		recent = recent[:cardMaxRows]
 	}
 
-	// 头部: 左侧未读数 + 右侧清除按钮
-	drawText(dc, fontHead, fmt.Sprintf("未读 %d 条", unread),
-		16, 10, w-110, 24, clTitle)
+	// 头部: 左侧未读数(无未读显示状态) + 右侧清除按钮
+	head := "暂无未读"
+	if unread > 0 {
+		head = fmt.Sprintf("未读 %d 条", unread)
+	}
+	drawText(dc, fontHead, head, 16, 10, w-110, 24, clTitle)
 	br := cardBtnRect(w)
 	ob2, _, _ := procSelectObject.Call(dc, brushBtn)
 	op2, _, _ := procSelectObject.Call(dc, penBtn)

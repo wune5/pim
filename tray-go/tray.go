@@ -37,7 +37,6 @@ func cardRefreshUI() {
 
 func onReady() {
 	uiSetIcon(drawIcon())
-	uiSetTooltip("pim 消息提醒")
 	uiSetTitle("pim")
 
 	var refreshUI func()
@@ -88,7 +87,6 @@ func onReady() {
 			mPause.set("暂停提醒")
 		}
 		uiSetIcon(drawIcon())
-		uiSetTooltip(buildTooltip())
 		cardRefreshUI()
 	}
 	refreshUI()

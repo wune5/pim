@@ -1,7 +1,7 @@
 //go:build windows
 
 // Windows 自研托盘: Shell_NotifyIcon + 隐藏窗口收鼠标事件。
-// 左键 = 开关悬浮卡片, 右键 = 原生菜单, 悬停 350ms = 弹出消息卡片。
+// 左键 = 开关悬浮卡片, 右键 = 原生菜单, 光标进入图标 = 立即弹出消息卡片。
 // 替代 fyne.io/systray 的 Windows 后端(systray 不暴露 hover 事件, 做不了 QQ 式悬浮卡片)。
 package main
 
@@ -10,10 +10,6 @@ import (
 	"sync"
 	"syscall"
 	"unsafe"
-)
-
-const (
-	timerHover = 1 // 托盘图标悬停定时器
 )
 
 // winItem 菜单项; sep=true 表示分隔线; onClick=nil 表示灰显状态行
@@ -97,9 +93,13 @@ func trayWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 	case wmTray:
 		switch lp {
 		case wmMouseMove:
-			// 悬停: 每次移动都重置 350ms 定时器, 停下来才触发弹卡
-			lastHover = getCursor()
-			procSetTimer.Call(hwnd, timerHover, 350, 0)
+			// 无延迟: 光标进入图标立即弹卡(替代 tooltip)
+			card.mu.Lock()
+			vis := card.vis
+			card.mu.Unlock()
+			if !vis {
+				cardShow(getCursor())
+			}
 		case wmLButtonUp:
 			cardToggle()
 		case wmRButtonUp:
@@ -108,12 +108,6 @@ func trayWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		return 0
 	case wmApply:
 		applyPending()
-		return 0
-	case wmTimer:
-		if wp == timerHover {
-			procKillTimer.Call(hwnd, timerHover)
-			hoverShowCard()
-		}
 		return 0
 	case wmClose:
 		procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&tray.nid)))
@@ -131,16 +125,6 @@ func trayWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 	}
 	r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wp, lp)
 	return r
-}
-
-var lastHover point
-
-// hoverShowCard 定时器到期: 光标仍停在图标附近才弹卡(防移开后误触发)
-func hoverShowCard() {
-	c := getCursor()
-	if abs32(c.X-lastHover.X) <= 24 && abs32(c.Y-lastHover.Y) <= 24 {
-		cardShow(c)
-	}
 }
 
 // applyPending 把跨线程提交的图标/tooltip 更新应用到托盘(必须在 UI 线程执行)

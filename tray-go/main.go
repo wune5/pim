@@ -129,6 +129,7 @@ func clearUnread() {
 	st.mu.Lock()
 	st.unread = 0
 	st.blinkOn = false
+	st.recent = nil // 清除后卡片不应再显示旧消息, 新消息从零开始累积
 	st.mu.Unlock()
 	cardRefreshUI()
 }
@@ -302,48 +303,6 @@ func clip(s string, n int) string {
 		return s
 	}
 	return string(r[:max(n-1, 1)]) + "…"
-}
-
-func buildTooltip() string {
-	st.mu.Lock()
-	connected, paused, unread := st.connected, st.paused, st.unread
-	recent := append([]Message{}, st.recent...)
-	st.mu.Unlock()
-
-	status := "已暂停"
-	switch {
-	case paused:
-	case connected:
-		status = "已连接"
-	default:
-		status = "连接断开, 重试中…"
-	}
-	head := fmt.Sprintf("pim 消息提醒 (%s)", status)
-	if unread == 0 {
-		return head
-	}
-	lines := []string{fmt.Sprintf("%s | 未读 %d 条:", head, unread)}
-	for i, m := range recent {
-		if i >= 3 {
-			break
-		}
-		lines = append(lines, fmt.Sprintf("%s %s: %s",
-			clip(m.App, 8), clip(m.Title, 12), clip(m.Body, 18)))
-	}
-	var b strings.Builder
-	total := 0
-	for _, l := range lines {
-		l = clip(l, 40)
-		if total+len(l) > 120 {
-			break
-		}
-		if b.Len() > 0 {
-			b.WriteByte('\n')
-		}
-		b.WriteString(l)
-		total += len(l) + 1
-	}
-	return b.String()
 }
 
 // ---------- 工具 ----------
