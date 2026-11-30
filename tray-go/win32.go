@@ -35,6 +35,14 @@ var (
 	procInvalidateRect           = user32.NewProc("InvalidateRect")
 	procBeginPaint               = user32.NewProc("BeginPaint")
 	procEndPaint                 = user32.NewProc("EndPaint")
+	procFillRect                 = user32.NewProc("FillRect")
+	procSetWindowRgn             = user32.NewProc("SetWindowRgn")
+	procCreateCompatibleDC       = gdi32.NewProc("CreateCompatibleDC")
+	procCreateCompatibleBitmap   = gdi32.NewProc("CreateCompatibleBitmap")
+	procDeleteDC                 = gdi32.NewProc("DeleteDC")
+	procDeleteObject             = gdi32.NewProc("DeleteObject")
+	procBitBlt                   = gdi32.NewProc("BitBlt")
+	procCreateRoundRectRgn       = gdi32.NewProc("CreateRoundRectRgn")
 	procDrawTextW                = user32.NewProc("DrawTextW")
 	procSetBkMode                = gdi32.NewProc("SetBkMode")
 	procSetTextColor             = gdi32.NewProc("SetTextColor")
@@ -59,6 +67,7 @@ const (
 	wmDestroy   = 0x0002
 	wmClose     = 0x0010
 	wmPaint     = 0x000F
+	wmEraseBkgnd = 0x0014
 	wmCommand   = 0x0111
 	wmTimer     = 0x0113
 	wmMouseMove = 0x0200

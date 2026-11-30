@@ -128,6 +128,7 @@ func cardShow(anchor point) {
 	procSetWindowPos.Call(h, ^uintptr(0) /*HWND_TOPMOST*/,
 		uintptr(x), uintptr(y), uintptr(w), uintptr(ht),
 		0x0040 /*SWP_SHOWWINDOW*/)
+	setCardRgn(h, w, ht)
 	procShowWindow.Call(h, 4 /*SW_SHOWNOACTIVATE*/)
 	procSetTimer.Call(h, timerWatch, 300, 0)
 	procInvalidateRect.Call(h, 0, 0)
@@ -160,7 +161,15 @@ func cardResize() {
 	procSetWindowPos.Call(card.hwnd, 0,
 		0, 0, uintptr(cardW), uintptr(ht),
 		0x2|0x4 /*SWP_NOMOVE|SWP_NOZORDER*/)
+	setCardRgn(card.hwnd, cardW, ht)
 	procInvalidateRect.Call(card.hwnd, 0, 0)
+}
+
+// setCardRgn 把窗口裁剪为与绘制一致的圆角矩形, 消掉四角黑残留。
+// 成功后区域归系统所有, 不用 DeleteObject。
+func setCardRgn(hwnd uintptr, w, h int32) {
+	rgn, _, _ := procCreateRoundRectRgn.Call(0, 0, uintptr(w+1), uintptr(h+1), 16, 16)
+	procSetWindowRgn.Call(hwnd, rgn, 1)
 }
 
 // cardWatchdog 每 300ms 检查: 光标离开「卡片+托盘图标」区域即隐藏
@@ -225,6 +234,8 @@ func cardWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 	case wmPaint:
 		paintCard(hwnd)
 		return 0
+	case wmEraseBkgnd:
+		return 1 // 双缓冲内自绘背景, 禁默认擦除防闪烁
 	case wmAppCard:
 		cardResize()
 		return 0
@@ -270,7 +281,9 @@ func cardWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 	return r
 }
 
-// paintCard GDI 绘制: 白底圆角卡片 + 头部未读数 + 消息列表
+// paintCard GDI 绘制: 内存 DC 双缓冲 → BitBlt 一次性上屏(无闪烁);
+// 白底圆角卡片 + 头部未读数/清除按钮 + 消息列表。
+// 圆角外区域由窗口区域(SetWindowRgn)裁掉, 不留黑角。
 func paintCard(hwnd uintptr) {
 	var ps paintStruct
 	hdc, _, _ := procBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
@@ -286,6 +299,26 @@ func paintCard(hwnd uintptr) {
 	}
 	card.mu.Unlock()
 
+	// 内存位图双缓冲
+	memDC, _, _ := procCreateCompatibleDC.Call(hdc)
+	defer procDeleteDC.Call(memDC)
+	hbmp, _, _ := procCreateCompatibleBitmap.Call(hdc, uintptr(w), uintptr(h))
+	defer procDeleteObject.Call(hbmp)
+	obmp, _, _ := procSelectObject.Call(memDC, hbmp)
+	defer procSelectObject.Call(memDC, obmp)
+
+	// 整面白底(圆角外的四角也要有确定内容, 虽然会被窗口区域裁掉)
+	bgRect := rect{L: 0, T: 0, R: w, B: h}
+	procFillRect.Call(memDC, uintptr(unsafe.Pointer(&bgRect)), brushBg)
+
+	// 圆角描边
+	op, _, _ := procSelectObject.Call(memDC, penBorder)
+	procRoundRect.Call(memDC, 0, 0, uintptr(w), uintptr(h), 16, 16)
+	procSelectObject.Call(memDC, op)
+	procSetBkMode.Call(memDC, 1) // TRANSPARENT
+
+	dc := memDC // 以下所有绘制都进内存缓冲
+
 	st.mu.Lock()
 	unread := st.unread
 	recent := append([]Message{}, st.recent...)
@@ -294,32 +327,27 @@ func paintCard(hwnd uintptr) {
 		recent = recent[:cardMaxRows]
 	}
 
-	// 白底圆角 + 灰描边
-	ob, _, _ := procSelectObject.Call(hdc, brushBg)
-	op, _, _ := procSelectObject.Call(hdc, penBorder)
-	procRoundRect.Call(hdc, 0, 0, uintptr(w), uintptr(h), 16, 16)
-	procSelectObject.Call(hdc, ob)
-	procSelectObject.Call(hdc, op)
-	procSetBkMode.Call(hdc, 1) // TRANSPARENT
-
 	// 头部: 左侧未读数 + 右侧清除按钮
-	drawText(hdc, fontHead, fmt.Sprintf("未读 %d 条", unread),
+	drawText(dc, fontHead, fmt.Sprintf("未读 %d 条", unread),
 		16, 10, w-110, 24, clTitle)
 	br := cardBtnRect(w)
-	ob2, _, _ := procSelectObject.Call(hdc, brushBtn)
-	op2, _, _ := procSelectObject.Call(hdc, penBtn)
-	procRoundRect.Call(hdc, uintptr(br.L), uintptr(br.T), uintptr(br.R), uintptr(br.B), 8, 8)
-	procSelectObject.Call(hdc, ob2)
-	procSelectObject.Call(hdc, op2)
-	drawTextC(hdc, fontBody, "清除", br, clBtnText)
+	ob2, _, _ := procSelectObject.Call(dc, brushBtn)
+	op2, _, _ := procSelectObject.Call(dc, penBtn)
+	procRoundRect.Call(dc, uintptr(br.L), uintptr(br.T), uintptr(br.R), uintptr(br.B), 8, 8)
+	procSelectObject.Call(dc, ob2)
+	procSelectObject.Call(dc, op2)
+	drawTextC(dc, fontBody, "清除", br, clBtnText)
 
 	// 消息列表(最新在上)
 	for i, m := range recent {
 		y := int32(cardHeadH) + int32(i)*cardRowH
-		drawText(hdc, fontTitle, rowTitle(m), 16, y+6, w-80, 20, clTitle)
-		drawText(hdc, fontBody, rowTime(m.TS), w-62, y+8, 50, 18, clTime)
-		drawText(hdc, fontBody, m.Body, 16, y+30, w-32, 18, clBody)
+		drawText(dc, fontTitle, rowTitle(m), 16, y+6, w-80, 20, clTitle)
+		drawText(dc, fontBody, rowTime(m.TS), w-62, y+8, 50, 18, clTime)
+		drawText(dc, fontBody, m.Body, 16, y+30, w-32, 18, clBody)
 	}
+
+	// 一次性上屏
+	procBitBlt.Call(hdc, 0, 0, uintptr(w), uintptr(h), memDC, 0, 0, 0x00CC0020 /*SRCCOPY*/)
 }
 
 // drawText 单行文本, 超宽自动省略号
