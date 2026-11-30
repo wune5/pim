@@ -30,7 +30,26 @@ const (
 	clBody   = 0x555555
 	clApp    = 0xD85241 // RGB(65,82,216) 应用名蓝
 	clTime   = 0x989898
+
+	clBtnBg       = 0xF2F2F2 // 清除按钮常态底色
+	clBtnBgHover  = 0xE4E4E4 // 悬停底色
+	clBtnBorder   = 0xC8C8C8
+	clBtnText     = 0x444444
 )
+
+// cardBtnRect 清除按钮在卡片头部的矩形(相对客户区)
+func cardBtnRect(w int32) rect {
+	return rect{L: w - 78, T: 9, R: w - 18, B: 33}
+}
+
+func ptInRect(r rect, p point) bool {
+	return p.X >= r.L && p.X < r.R && p.Y >= r.T && p.Y < r.B
+}
+
+// lpPoint 从鼠标消息的 lParam 提取客户区坐标
+func lpPoint(lp uintptr) point {
+	return point{X: int32(int16(uint16(lp))), Y: int32(int16(uint16(lp >> 16)))}
+}
 
 var card struct {
 	mu        sync.Mutex
@@ -38,8 +57,10 @@ var card struct {
 	vis       bool
 	x, y, w, h int32
 	ax, ay    int32 // 弹出时光标位置(= 托盘图标锚点)
+	btnHover  bool  // 鼠标悬停在清除按钮上
 	fontHead, fontTitle, fontBody uintptr
 	brushBg, penBorder            uintptr
+	brushBtn, brushBtnHover, penBtn uintptr
 }
 
 var cardWndProcCb = syscall.NewCallback(cardWndProc)
@@ -116,6 +137,7 @@ func cardHide() {
 	card.mu.Lock()
 	vis, hwnd := card.vis, card.hwnd
 	card.vis = false
+	card.btnHover = false
 	card.mu.Unlock()
 	if vis && hwnd != 0 {
 		procKillTimer.Call(hwnd, timerWatch)
@@ -191,6 +213,9 @@ func cardEnsure() uintptr {
 	card.fontBody = makeFont(-13, 400)
 	card.brushBg, _, _ = procCreateSolidBrush.Call(clBg)
 	card.penBorder, _, _ = procCreatePen.Call(0 /*PS_SOLID*/, 1, clBorder)
+	card.brushBtn, _, _ = procCreateSolidBrush.Call(clBtnBg)
+	card.brushBtnHover, _, _ = procCreateSolidBrush.Call(clBtnBgHover)
+	card.penBtn, _, _ = procCreatePen.Call(0, 1, clBtnBorder)
 	card.mu.Unlock()
 	return h
 }
@@ -208,8 +233,33 @@ func cardWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 			cardWatchdog()
 		}
 		return 0
+	case wmMouseMove:
+		pt := lpPoint(lp)
+		card.mu.Lock()
+		hover := ptInRect(cardBtnRect(card.w), pt)
+		changed := hover != card.btnHover
+		card.btnHover = hover
+		card.mu.Unlock()
+		if changed {
+			procInvalidateRect.Call(hwnd, 0, 0)
+		}
+		return 0
 	case wmLButtonUp:
+		pt := lpPoint(lp)
+		card.mu.Lock()
+		inBtn := ptInRect(cardBtnRect(card.w), pt)
+		card.mu.Unlock()
 		cardHide()
+		if inBtn {
+			// 清除按钮: 只清未读, 不打开桌面
+			go func() {
+				clearUnread()
+				if uiRefreshHook != nil {
+					uiRefreshHook()
+				}
+			}()
+			return 0
+		}
 		go func() {
 			clearUnread()
 			openURL(serverURL + "/")
@@ -230,6 +280,10 @@ func paintCard(hwnd uintptr) {
 	w, h := card.w, card.h
 	fontHead, fontTitle, fontBody := card.fontHead, card.fontTitle, card.fontBody
 	brushBg, penBorder := card.brushBg, card.penBorder
+	brushBtn, penBtn, btnHover := card.brushBtn, card.penBtn, card.btnHover
+	if btnHover {
+		brushBtn = card.brushBtnHover
+	}
 	card.mu.Unlock()
 
 	st.mu.Lock()
@@ -248,9 +302,16 @@ func paintCard(hwnd uintptr) {
 	procSelectObject.Call(hdc, op)
 	procSetBkMode.Call(hdc, 1) // TRANSPARENT
 
-	// 头部
+	// 头部: 左侧未读数 + 右侧清除按钮
 	drawText(hdc, fontHead, fmt.Sprintf("未读 %d 条", unread),
-		16, 10, w-32, 24, clTitle)
+		16, 10, w-110, 24, clTitle)
+	br := cardBtnRect(w)
+	ob2, _, _ := procSelectObject.Call(hdc, brushBtn)
+	op2, _, _ := procSelectObject.Call(hdc, penBtn)
+	procRoundRect.Call(hdc, uintptr(br.L), uintptr(br.T), uintptr(br.R), uintptr(br.B), 8, 8)
+	procSelectObject.Call(hdc, ob2)
+	procSelectObject.Call(hdc, op2)
+	drawTextC(hdc, fontBody, "清除", br, clBtnText)
 
 	// 消息列表(最新在上)
 	for i, m := range recent {
@@ -270,6 +331,16 @@ func drawText(hdc, font uintptr, s string, x, y, w, h int32, color uint32) {
 	procDrawTextW.Call(hdc, utf16Ptr(b), ^uintptr(0) /*cchText=-1*/,
 		uintptr(unsafe.Pointer(&r)),
 		0x20|0x8000|0x800) // DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX
+}
+
+// drawTextC 水平+垂直居中的单行文本(按钮用)
+func drawTextC(hdc, font uintptr, s string, r rect, color uint32) {
+	procSelectObject.Call(hdc, font)
+	procSetTextColor.Call(hdc, uintptr(color))
+	b := utf16Clip(s, 100)
+	procDrawTextW.Call(hdc, utf16Ptr(b), ^uintptr(0),
+		uintptr(unsafe.Pointer(&r)),
+		0x20|0x1|0x4) // DT_SINGLELINE|DT_CENTER|DT_VCENTER
 }
 
 func rowTitle(m Message) string {

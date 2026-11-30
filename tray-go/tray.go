@@ -25,6 +25,7 @@ var (
 	uiAddSeparator func()
 	uiDisable      func(r menuRef)
 	uiCardRefresh  func() // 悬浮卡片开着时刷新内容(仅 Windows 实现)
+	uiRefreshHook  func() // 整体 UI 刷新(图标/tooltip/菜单), 卡片清除按钮用
 )
 
 // cardRefreshUI 通知悬浮卡片重绘(卡片隐藏时各实现内部自动 no-op)
@@ -91,6 +92,7 @@ func onReady() {
 		cardRefreshUI()
 	}
 	refreshUI()
+	uiRefreshHook = refreshUI
 
 	// 未读闪烁: QQ 式, 不点不停
 	go func() {
