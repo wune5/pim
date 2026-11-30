@@ -106,6 +106,13 @@ var (
 
 func init() {
 	focusReq = make(chan struct{}, 1)
+	// findDesktop 托盘钩子: 投递请求即返回(容量 1, 连点去重), 由 focusWorker 异步执行
+	findDesktop = func() {
+		select {
+		case focusReq <- struct{}{}:
+		default:
+		}
+	}
 	testFocus = func() bool {
 		runtime.LockOSThread()
 		procCoInitializeEx.Call(0, 2 /*APARTMENTTHREADED*/)
