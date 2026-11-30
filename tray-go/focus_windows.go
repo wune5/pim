@@ -27,6 +27,7 @@ var desktopTabTitles = []string{"pim 桌面", "Ubuntu KDE"}
 const (
 	objidClient     = 0xFFFFFFFC // 窗口客户区 MSAA 对象
 	rolePageTab     = 37         // ROLE_SYSTEM_PAGETAB
+	rolePageTabLst  = 60         // ROLE_SYSTEM_PAGETABLIST(标签条容器)
 	maxWalkNodes    = 3000       // MSAA 树遍历节点上限(桌面页内容树可能很大)
 	switchTries     = 8          // 无障碍树懒建重试次数
 	switchRetryWait = 800 * time.Millisecond
@@ -104,12 +105,14 @@ const (
 // ---------- 托盘集成入口 ----------
 
 var (
-	focusReq chan struct{} // 切换请求(容量 1, 连点去重)
-	testFocus func() bool // --focus 自测入口(仅 Windows)
+	focusReq  chan struct{} // 切换请求(容量 1, 连点去重)
+	focusRes  chan bool     // 切换结果(testFocus 同步等待用)
+	testFocus func() bool   // --focus 自测入口(仅 Windows)
 )
 
 func init() {
 	focusReq = make(chan struct{}, 1)
+	focusRes = make(chan bool, 1)
 	// findDesktop 托盘钩子: 投递请求即返回(容量 1, 连点去重), 由 focusWorker 异步执行
 	findDesktop = func() {
 		select {
@@ -117,10 +120,20 @@ func init() {
 		default:
 		}
 	}
+	// 注意: COM 对象有套间亲和性, 缓存等一切 MSAA 操作必须只在 focusWorker
+	// 线程发生; 自测也经请求通道走 worker(带超时), 绝不能在其他线程直调
 	testFocus = func() bool {
-		runtime.LockOSThread()
-		procCoInitializeEx.Call(0, 2 /*APARTMENTTHREADED*/)
-		return focusDesktop()
+		select {
+		case focusReq <- struct{}{}:
+		default:
+		}
+		select {
+		case r := <-focusRes:
+			return r
+		case <-time.After(30 * time.Second):
+			logf("focus: 自测等待超时")
+			return false
+		}
 	}
 	go focusWorker()
 }
@@ -135,9 +148,16 @@ func focusWorker() {
 	for {
 		select {
 		case <-focusReq:
-			if !focusDesktop() {
+			t0 := time.Now()
+			ok := focusDesktop()
+			if !ok {
 				logf("focus: 未找回桌面标签, 回退打开新页")
 				openURL(serverURL + "/")
+			}
+			logf("focus done in %v", time.Since(t0).Round(time.Millisecond))
+			select {
+			case focusRes <- ok:
+			default:
 			}
 		case <-keep.C:
 			msaaKeepWarm()
@@ -274,15 +294,20 @@ func msaaFindTab(hwnd uintptr) (msaaTab, bool) {
 	tl, ch := tabCache.tablist, tabCache.hwnd
 	tabCache.mu.Unlock()
 	if tl != 0 && ch == hwnd {
+		t1 := time.Now()
 		if t, ok := matchInTablist(tl); ok {
+			logf("tab cache hit in %v", time.Since(t1).Round(time.Millisecond))
 			return t, true
 		}
+		logf("tab cache enumerate failed in %v", time.Since(t1).Round(time.Millisecond))
 		// 缓存失配: 释放旧引用, 慢路径命中后重建
 		comcall(tl, 2 /*Release*/)
 		tabCache.mu.Lock()
 		tabCache.tablist = 0
 		tabCache.mu.Unlock()
 		logf("tab cache miss, rebuild")
+	} else if tl == 0 {
+		logf("tab cache empty, full walk")
 	}
 	_, t, ok := findTabs(hwnd, maxWalkNodes, tabMatch)
 	if ok {
@@ -301,12 +326,16 @@ func primeCache() {
 	}
 }
 
-// cacheTablist 从命中标签取得标签条容器引用并缓存。
-// 调用方持有 t.parent 的一个引用(用完自行 Release), 缓存单独持有自己的引用
+// cacheTablist 缓存标签列表的父容器引用。优先用遍历命中时捕获的直接父容器
+// (walkAccTabs 已 AddRef, 权移交本函数), 回退 accParent / 简易子 parent;
+// 建成后校验枚举子节点可用, 失败记日志不留坏缓存
 func cacheTablist(t msaaTab, hwnd uintptr) {
 	var tl uintptr
-	if t.childID != 0 {
-		tl = t.parent // 简易子元素的 parent 就是标签条容器
+	if walkContainer != 0 {
+		tl = walkContainer // 遍历时捕获并 AddRef, 引用移交缓存
+		walkContainer = 0
+	} else if t.childID != 0 {
+		tl = t.parent // 简易子元素的 parent 就是容器
 		comcall(tl, 1 /*AddRef*/, 0)
 	} else {
 		var pv VARIANT
@@ -315,12 +344,27 @@ func cacheTablist(t msaaTab, hwnd uintptr) {
 			tl = pv.Val // get_accParent 返回新引用
 		}
 	}
+	// 校验: 容器必须能枚举出子节点(空枚举说明引用失效或拿错对象)
+	if tl != 0 {
+		var cnt int32
+		comcall(tl, accChildCount, uintptr(unsafe.Pointer(&cnt)))
+		if cnt <= 0 {
+			logf("tab cache: container childCount=%d, drop", cnt)
+			comcall(tl, 2 /*Release*/)
+			tl = 0
+		}
+	}
 	tabCache.mu.Lock()
 	old := tabCache.tablist
 	tabCache.hwnd, tabCache.tablist = hwnd, tl
 	tabCache.mu.Unlock()
 	if old != 0 {
 		comcall(old, 2 /*Release*/)
+	}
+	if tl != 0 {
+		logf("tab cache built hwnd=0x%x", hwnd)
+	} else {
+		logf("tab cache build FAILED")
 	}
 }
 
@@ -396,11 +440,13 @@ func findTabs(hwnd uintptr, budget int, match func(string) bool) ([]msaaTab, msa
 	var tabs []msaaTab
 	var hit msaaTab
 	walkNodes = 0
+	walkContainer = 0
 	stopped := walkAccTabs(pacc, 0, &tabs, &hit, budget, match)
 	return tabs, hit, stopped && match != nil
 }
 
 var walkNodes int
+var walkContainer uintptr // 命中标签的直接父容器(遍历时 AddRef 捕获)
 
 // walkAccTabs 递归遍历: 子元素两种形态, VT_DISPATCH=独立 IAccessible 对象;
 // VT_I4=简易子 ID 经父对象访问。命中 match 时返回 true 并向上终止整棵遍历。
@@ -435,10 +481,17 @@ func walkAccTabs(pacc uintptr, depth int, tabs *[]msaaTab, hit *msaaTab, budget 
 			if role == rolePageTab {
 				t := msaaTab{child, 0, accNameStr(child, self)}
 				if match != nil && match(t.name) {
+					// 捕获命中标签的直接父容器(枚举其子节点即标签列表, 缓存用)
+					if walkContainer == 0 {
+						if n := comcall(pacc, 1 /*AddRef*/, 0); n != 0 {
+							walkContainer = pacc
+						}
+					}
 					*hit = t
 					return true
 				}
 				*tabs = append(*tabs, t)
+				comcall(child, 2 /*Release*/) // 仅取名字, 引用即还
 			} else if walkAccTabs(child, depth+1, tabs, hit, budget, match) {
 				return true
 			}
@@ -449,6 +502,11 @@ func walkAccTabs(pacc uintptr, depth int, tabs *[]msaaTab, hit *msaaTab, budget 
 			if role == rolePageTab {
 				t := msaaTab{pacc, cid, accNameStr(pacc, cv)}
 				if match != nil && match(t.name) {
+					if walkContainer == 0 {
+						if n := comcall(pacc, 1 /*AddRef*/, 0); n != 0 {
+							walkContainer = pacc
+						}
+					}
 					*hit = t
 					return true
 				}

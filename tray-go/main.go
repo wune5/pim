@@ -117,8 +117,12 @@ var httpClient = &http.Client{
 // ---------- 入口 ----------
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "--focus" {
-		// 自测: 三级策略找回桌面标签页, 命中退出 0, 未命中退出 2
+	if len(os.Args) > 1 && (os.Args[1] == "--focus" || os.Args[1] == "--focus2") {
+		// 自测: 三级策略找回桌面标签页, 命中退出 0, 未命中退出 2。
+		// --focus2 先等 6s 让 focusWorker 预取缓存(模拟常驻托盘热缓存场景)
+		if os.Args[1] == "--focus2" {
+			time.Sleep(6 * time.Second)
+		}
 		if testFocus == nil {
 			fmt.Println("--focus only supported on windows")
 			os.Exit(3)
@@ -145,6 +149,7 @@ func clearUnread() {
 	cardRefreshUI()
 	// 同步服务器: 清掉 relay 历史, 避免重启托盘重连时重放已清除的消息
 	go func() {
+		t0 := time.Now()
 		req, err := http.NewRequest(http.MethodPost, serverURL+"/notify/clear", nil)
 		if err != nil {
 			logf("clear server ERROR: %v", err)
@@ -158,7 +163,7 @@ func clearUnread() {
 			return
 		}
 		resp.Body.Close()
-		logf("server history cleared: %d", resp.StatusCode)
+		logf("server history cleared: %d (in %v)", resp.StatusCode, time.Since(t0).Round(time.Millisecond))
 	}()
 }
 
