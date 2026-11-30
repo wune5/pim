@@ -289,6 +289,9 @@ connect();
 # 右下角 toast + 系统弹窗 + 侧栏消息列表三路呈现。
 INJECT_JS = """(function(){
 if(window.__PIM_NOTIFY__)return;window.__PIM_NOTIFY__=1;
+// 固定标签页标题, 托盘靠它用 MSAA 找回已开的桌面标签(应用会动态改标题, 周期性压回)
+document.title='pim \u684c\u9762';
+setInterval(function(){document.title='pim \u684c\u9762'},3000);
 const css=document.createElement('style');
 css.textContent=`#pim-ask{position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:2147483001;display:none;align-items:center;gap:10px;background:#fff;border:1px solid #e3e5e8;border-radius:10px;padding:10px 16px;box-shadow:0 4px 16px rgba(0,0,0,.18);font-size:14px;color:#333}
 #pim-ask button{border:0;background:#2563eb;color:#fff;border-radius:6px;padding:6px 14px;cursor:pointer;font-size:13px}
