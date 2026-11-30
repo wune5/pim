@@ -420,6 +420,18 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
 
+    def do_POST(self):
+        # 托盘/页面清除已读消息: 清掉历史, 避免客户端重启重连时重放
+        if self.path.startswith("/clear"):
+            with relay.lock:
+                relay.messages = []
+            self.send_response(204)
+            self.end_headers()
+            print("历史已清空 (via POST %s)" % self.path, flush=True)
+        else:
+            self.send_response(404)
+            self.end_headers()
+
     def log_message(self, fmt, *args):
         # 访问日志落到 /tmp/relay.log, 便于排查浏览器端连接问题
         try:

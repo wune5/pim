@@ -132,6 +132,23 @@ func clearUnread() {
 	st.recent = nil // 清除后卡片不应再显示旧消息, 新消息从零开始累积
 	st.mu.Unlock()
 	cardRefreshUI()
+	// 同步服务器: 清掉 relay 历史, 避免重启托盘重连时重放已清除的消息
+	go func() {
+		req, err := http.NewRequest(http.MethodPost, serverURL+"/notify/clear", nil)
+		if err != nil {
+			logf("clear server ERROR: %v", err)
+			return
+		}
+		c := *httpClient
+		c.Timeout = 5 * time.Second
+		resp, err := c.Do(req)
+		if err != nil {
+			logf("clear server ERROR: %v", err)
+			return
+		}
+		resp.Body.Close()
+		logf("server history cleared: %d", resp.StatusCode)
+	}()
 }
 
 // ---------- 消息处理 ----------
