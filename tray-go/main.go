@@ -117,6 +117,17 @@ var httpClient = &http.Client{
 // ---------- 入口 ----------
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--focus" {
+		// 自测: 三级策略找回桌面标签页, 命中退出 0, 未命中退出 2
+		if testFocus == nil {
+			fmt.Println("--focus only supported on windows")
+			os.Exit(3)
+		}
+		if !testFocus() {
+			os.Exit(2)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "--test-once" {
 		testOnce()
 		return

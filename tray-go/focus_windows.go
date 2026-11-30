@@ -1,0 +1,336 @@
+//go:build windows
+
+// 找回已打开的网页桌面标签页(三级策略):
+//  1. 窗口标题匹配: 桌面页为活动标签时窗口标题含目标名, 直接置前(瞬时)
+//  2. MSAA 切标签: Chromium 标签条不在 UIA 树里但在 MSAA(IAccessible) 树里
+//     (ROLE_SYSTEM_PAGETAB=37), accDoDefaultAction 等效点击该标签;
+//     Edge 无障碍树懒建+客户端断开后回收, 冷连接需轮询等待重建
+//  3. 都失败由 worker 回退 openURL 开新标签
+//
+// COM STA 要求所有调用在同一线程: 独立 goroutine LockOSThread + channel 串行化;
+// 后台 15s 心跳探测窗口, 减少 Edge 回收无障碍树导致的冷等待。
+package main
+
+import (
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+	"unsafe"
+)
+
+// 桌面页标签匹配词: relay 注入固定标题「pim 桌面」;「Ubuntu KDE」是注入生效前
+// 旧桌面页的原始标题(Selkies 页), 保留兜底。Edge 标签名带内存占用后缀, 用 contains。
+var desktopTabTitles = []string{"pim 桌面", "Ubuntu KDE"}
+
+const (
+	objidClient = 0xFFFFFFFC // 窗口客户区 MSAA 对象
+	rolePageTab = 37         // ROLE_SYSTEM_PAGETAB
+	maxWalkNodes = 3000      // MSAA 树遍历节点上限(桌面页内容树可能很大)
+	switchTries  = 8         // 无障碍树懒建重试次数
+	switchRetryWait = 800 * time.Millisecond
+)
+
+var (
+	ole32  = syscall.NewLazyDLL("ole32.dll")
+	oleacc = syscall.NewLazyDLL("oleacc.dll")
+)
+
+var (
+	procCoInitializeEx             = ole32.NewProc("CoInitializeEx")
+	procEnumWindows                = user32.NewProc("EnumWindows")
+	procIsWindowVisible            = user32.NewProc("IsWindowVisible")
+	procGetWindowTextW             = user32.NewProc("GetWindowTextW")
+	procGetClassNameW              = user32.NewProc("GetClassNameW")
+	procIsIconic                   = user32.NewProc("IsIconic")
+	procAccessibleObjectFromWindow = oleacc.NewProc("AccessibleObjectFromWindow")
+	procAccessibleChildren         = oleacc.NewProc("AccessibleChildren")
+)
+
+var iidIAccessible = GUID{0x618736e0, 0x3c3d, 0x11cf,
+	[8]byte{0x81, 0x0c, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}}
+
+// ---------- COM 基础 ----------
+
+type GUID struct {
+	D1 uint32
+	D2 uint16
+	D3 uint16
+	D4 [8]byte
+}
+
+// VARIANT, x64 下 24 字节
+type VARIANT struct {
+	VT  uint16
+	R1  uint16
+	R2  uint16
+	R3  uint16
+	Val uintptr
+	R4  uintptr
+}
+
+const (
+	vtI4       = 3
+	vtDispatch = 9
+	vtBstr     = 8
+)
+
+// vt 取 COM 对象 vtable 第 idx 项地址
+func vt(p uintptr, idx int) uintptr {
+	t := *(*uintptr)(unsafe.Pointer(p))
+	return *(*uintptr)(unsafe.Pointer(t + uintptr(idx)*8))
+}
+
+func comcall(p uintptr, idx int, args ...uintptr) uintptr {
+	all := append([]uintptr{p}, args...)
+	r1, _, _ := syscall.SyscallN(vt(p, idx), all...)
+	return r1
+}
+
+func childToPtr(v *VARIANT) uintptr { return uintptr(unsafe.Pointer(v)) }
+
+// IAccessible vtable 下标(IDispatch 占 0-6, 经 oleacc.h 核对)
+const (
+	accChildCount   = 8
+	accName         = 10
+	accRole         = 13
+	accDoDefaultAct = 25
+)
+
+// ---------- 托盘集成入口 ----------
+
+var (
+	focusReq chan struct{} // 切换请求(容量 1, 连点去重)
+	testFocus func() bool // --focus 自测入口(仅 Windows)
+)
+
+func init() {
+	focusReq = make(chan struct{}, 1)
+	testFocus = func() bool {
+		runtime.LockOSThread()
+		procCoInitializeEx.Call(0, 2 /*APARTMENTTHREADED*/)
+		return focusDesktop()
+	}
+	go focusWorker()
+}
+
+// focusWorker 常驻 COM 线程: 处理切换请求 + 周期性探测保活
+func focusWorker() {
+	runtime.LockOSThread()
+	procCoInitializeEx.Call(0, 2)
+	keep := time.NewTicker(15 * time.Second)
+	defer keep.Stop()
+	for {
+		select {
+		case <-focusReq:
+			if !focusDesktop() {
+				logf("focus: 未找回桌面标签, 回退打开新页")
+				openURL(serverURL + "/")
+			}
+		case <-keep.C:
+			msaaKeepWarm()
+		}
+	}
+}
+
+// focusDesktop 三级策略, 命中返回 true(不做回退, 由调用方决定)
+func focusDesktop() bool {
+	wins := chromiumWindows()
+
+	// 1) 桌面页是活动标签: 窗口标题直接命中, 置前即可
+	for _, h := range wins {
+		if tabMatch(winTitle(h)) {
+			logf("focus: 窗口标题命中, 置前 hwnd=0x%x", h)
+			frontWindow(h)
+			return true
+		}
+	}
+
+	// 2) 桌面页被切到后台: MSAA 遍历标签条 accDoDefaultAction 切换
+	for _, h := range wins {
+		for try := 0; try < switchTries; try++ {
+			tabs := msaaTabs(h)
+			for _, t := range tabs {
+				if tabMatch(t.name) {
+					cv := VARIANT{VT: vtI4} // CHILDID_SELF
+					if t.childID != 0 {
+						cv.Val = uintptr(uint32(t.childID))
+					}
+					hr := comcall(t.parent, accDoDefaultAct, childToPtr(&cv))
+					frontWindow(h)
+					logf("focus: MSAA 切标签 %q hwnd=0x%x try=%d hr=0x%x", t.name, h, try, hr)
+					return true
+				}
+			}
+			if len(tabs) > 0 {
+				break // 树已建但没有目标标签, 不必等重建
+			}
+			time.Sleep(switchRetryWait) // 树还没建好(懒建), 等待重试
+		}
+	}
+	return false
+}
+
+// tabMatch 标签名(或窗口标题)是否为桌面页
+func tabMatch(s string) bool {
+	s = strings.ToLower(s)
+	for _, kw := range desktopTabTitles {
+		if strings.Contains(s, strings.ToLower(kw)) {
+			return true
+		}
+	}
+	return false
+}
+
+// frontWindow 恢复最小化并置前
+func frontWindow(hwnd uintptr) {
+	if ic, _, _ := procIsIconic.Call(hwnd); ic != 0 {
+		procShowWindow.Call(hwnd, 9 /*SW_RESTORE*/)
+	}
+	procSetForegroundWindow.Call(hwnd)
+}
+
+// msaaKeepWarm 周期探测: 让 Edge 感知无障碍客户端存活, 减缓树回收
+func msaaKeepWarm() {
+	for _, h := range chromiumWindows() {
+		var pacc uintptr
+		hr, _, _ := procAccessibleObjectFromWindow.Call(h, objidClient,
+			uintptr(unsafe.Pointer(&iidIAccessible)), uintptr(unsafe.Pointer(&pacc)))
+		if hr != 0 || pacc == 0 {
+			continue
+		}
+		var cnt int32
+		comcall(pacc, accChildCount, uintptr(unsafe.Pointer(&cnt)))
+		comcall(pacc, 2 /*Release*/)
+	}
+}
+
+// ---------- Chromium 窗口枚举 ----------
+
+var (
+	chromiumHwnds  []uintptr
+	chromiumEnumCb = syscall.NewCallback(chromiumEnumProc)
+)
+
+func chromiumEnumProc(hwnd, lp uintptr) uintptr {
+	if vis, _, _ := procIsWindowVisible.Call(hwnd); vis == 0 {
+		return 1
+	}
+	buf := make([]uint16, 128)
+	procGetClassNameW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), 128)
+	if utf16ToStr(buf) == "Chrome_WidgetWin_1" {
+		chromiumHwnds = append(chromiumHwnds, hwnd)
+	}
+	return 1
+}
+
+func chromiumWindows() []uintptr {
+	chromiumHwnds = nil
+	procEnumWindows.Call(chromiumEnumCb, 0)
+	return chromiumHwnds
+}
+
+func winTitle(hwnd uintptr) string {
+	buf := make([]uint16, 256)
+	n, _, _ := procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), 256)
+	return utf16ToStr(buf[:n])
+}
+
+func utf16ToStr(b []uint16) string {
+	for i, c := range b {
+		if c == 0 {
+			return syscall.UTF16ToString(b[:i])
+		}
+	}
+	return syscall.UTF16ToString(b)
+}
+
+// ---------- MSAA 树遍历 ----------
+
+type msaaTab struct {
+	parent  uintptr
+	childID int32
+	name    string
+}
+
+func msaaTabs(hwnd uintptr) []msaaTab {
+	var pacc uintptr
+	hr, _, _ := procAccessibleObjectFromWindow.Call(hwnd, objidClient,
+		uintptr(unsafe.Pointer(&iidIAccessible)), uintptr(unsafe.Pointer(&pacc)))
+	if hr != 0 || pacc == 0 {
+		return nil
+	}
+	var tabs []msaaTab
+	walkAccTabs(pacc, 0, &tabs)
+	return tabs
+}
+
+var walkNodes int
+
+// walkAccTabs 递归遍历 MSAA 树收集 PAGETAB(role=37)。
+// 子元素两种形态: VT_DISPATCH=独立 IAccessible 对象; VT_I4=简易子 ID 经父访问。
+func walkAccTabs(pacc uintptr, depth int, tabs *[]msaaTab) {
+	defer comcall(pacc, 2 /*Release*/)
+	if depth > 14 {
+		return
+	}
+	walkNodes++
+	if walkNodes > maxWalkNodes {
+		return
+	}
+	var cnt int32
+	comcall(pacc, accChildCount, uintptr(unsafe.Pointer(&cnt)))
+	if cnt <= 0 {
+		return
+	}
+	vars := make([]VARIANT, cnt)
+	got := int32(0)
+	hr, _, _ := procAccessibleChildren.Call(pacc, 0, uintptr(cnt),
+		uintptr(unsafe.Pointer(&vars[0])), uintptr(unsafe.Pointer(&got)))
+	if hr != 0 {
+		return
+	}
+	for i := int32(0); i < got; i++ {
+		v := vars[i]
+		switch v.VT {
+		case vtDispatch: // 子对象是独立 IAccessible
+			child := v.Val
+			self := VARIANT{VT: vtI4}
+			role := accRoleInt(child, self)
+			if role == rolePageTab {
+				*tabs = append(*tabs, msaaTab{child, 0, accNameStr(child, self)})
+			} else {
+				walkAccTabs(child, depth+1, tabs) // 内部 Release
+			}
+		case vtI4: // 简易子元素, 经父对象访问
+			cid := int32(v.Val)
+			cv := VARIANT{VT: vtI4, Val: uintptr(uint32(cid))}
+			role := accRoleInt(pacc, cv)
+			if role == rolePageTab {
+				*tabs = append(*tabs, msaaTab{pacc, cid, accNameStr(pacc, cv)})
+			}
+		}
+	}
+}
+
+func accNameStr(pacc uintptr, child VARIANT) string {
+	var bstr uintptr
+	comcall(pacc, accName, childToPtr(&child), uintptr(unsafe.Pointer(&bstr)))
+	if bstr == 0 {
+		return ""
+	}
+	l := *(*int32)(unsafe.Pointer(bstr - 4))
+	if l <= 0 {
+		return ""
+	}
+	return utf16ToStr((*[1 << 15]uint16)(unsafe.Pointer(bstr))[:l:l])
+}
+
+func accRoleInt(pacc uintptr, child VARIANT) int32 {
+	var rv VARIANT
+	comcall(pacc, accRole, childToPtr(&child), uintptr(unsafe.Pointer(&rv)))
+	if rv.VT == vtI4 {
+		return int32(rv.Val)
+	}
+	return -1
+}

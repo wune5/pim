@@ -269,7 +269,7 @@ func cardWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		}
 		go func() {
 			clearUnread()
-			openURL(serverURL + "/")
+			openDesktop()
 		}()
 		return 0
 	}

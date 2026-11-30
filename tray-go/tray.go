@@ -35,6 +35,20 @@ func cardRefreshUI() {
 	}
 }
 
+// findDesktop 由 Windows 实现(focus_windows.go)注入: 找回已开的桌面标签页,
+// 异步执行, 失败内部自动回退 openURL; 其余平台为 nil 直接开新页
+var findDesktop func()
+
+// openDesktop 打开网页桌面: Windows 优先找回已开的标签页(活动标签秒切,
+// 后台标签 MSAA 切换), 找不回才开新标签
+func openDesktop() {
+	if findDesktop != nil {
+		findDesktop()
+		return
+	}
+	openURL(serverURL + "/")
+}
+
 func onReady() {
 	uiSetIcon(drawIcon())
 	uiSetTitle("pim")
@@ -48,7 +62,7 @@ func onReady() {
 	uiAddSeparator()
 	uiAddItem("打开网页桌面", "在浏览器打开 pim 桌面", func() {
 		clearUnread()
-		openURL(serverURL + "/")
+		openDesktop()
 	})
 	mPause := uiAddItem("暂停提醒", "暂停/恢复系统通知", func() {
 		st.mu.Lock()
