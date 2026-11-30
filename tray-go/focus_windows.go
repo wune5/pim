@@ -43,6 +43,7 @@ var (
 	procGetWindowTextW             = user32.NewProc("GetWindowTextW")
 	procGetClassNameW              = user32.NewProc("GetClassNameW")
 	procIsIconic                   = user32.NewProc("IsIconic")
+	prockeybd_event                = user32.NewProc("keybd_event")
 	procAccessibleObjectFromWindow = oleacc.NewProc("AccessibleObjectFromWindow")
 	procAccessibleChildren         = oleacc.NewProc("AccessibleChildren")
 )
@@ -189,11 +190,15 @@ func tabMatch(s string) bool {
 	return false
 }
 
-// frontWindow 恢复最小化并置前
+// frontWindow 恢复最小化并置前。
+// 前台锁: 本进程不拥有前台权限时 SetForegroundWindow 会被系统静默拒绝,
+// 先模拟一次 Alt 按下/抬起解锁(标准 hack), 再置前。
 func frontWindow(hwnd uintptr) {
 	if ic, _, _ := procIsIconic.Call(hwnd); ic != 0 {
 		procShowWindow.Call(hwnd, 9 /*SW_RESTORE*/)
 	}
+	prockeybd_event.Call(0x12 /*VK_MENU*/, 0, 0, 0)
+	prockeybd_event.Call(0x12, 0, 2 /*KEYEVENTF_KEYUP*/, 0)
 	procSetForegroundWindow.Call(hwnd)
 }
 
