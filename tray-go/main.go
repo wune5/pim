@@ -10,8 +10,8 @@
 //
 //	{"server": "https://192.168.20.19:3001", "verify_tls": false}
 //
-// 单文件静态编译, 无运行时依赖:
-//	go build -ldflags "-s -w" -o pim-tray.exe .
+// 单文件静态编译, 无运行时依赖(windowsgui 子系统, 双击运行不弹 cmd 窗口):
+//	go build -ldflags "-s -w -H windowsgui" -o pim-tray.exe .
 package main
 
 import (
