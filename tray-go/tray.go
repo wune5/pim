@@ -71,8 +71,7 @@ func onReady() {
 		refreshUI()
 	})
 	uiAddItem("清除未读", "清除未读计数并停止闪烁", func() {
-		clearUnread()
-		refreshUI()
+		clearUnread() // 内部已刷新图标/卡片
 	})
 	uiAddSeparator()
 	uiAddItem("退出", "退出托盘程序", func() { uiQuit() })

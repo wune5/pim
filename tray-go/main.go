@@ -149,7 +149,14 @@ func clearUnread() {
 	st.blinkOn = false
 	st.recent = nil // 清除后卡片不应再显示旧消息, 新消息从零开始累积
 	st.mu.Unlock()
-	cardRefreshUI()
+	// 重绘托盘图标(去角标/停闪烁) + 刷新卡片。
+	// 只调 cardRefreshUI 是不够的: 闪烁定时器在未读清零后 need=false 不再重绘,
+	// 最后画上去的带角标图标会永久卡在任务栏(点消息行/打开桌面都出现过)
+	if uiRefreshHook != nil {
+		uiRefreshHook()
+	} else {
+		cardRefreshUI()
+	}
 	// 同步服务器: 清掉 relay 历史, 避免重启托盘重连时重放已清除的消息
 	go func() {
 		t0 := time.Now()

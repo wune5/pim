@@ -258,13 +258,8 @@ func cardWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		card.mu.Unlock()
 		cardHide()
 		if inBtn {
-			// 清除按钮: 只清未读, 不打开桌面
-			go func() {
-				clearUnread()
-				if uiRefreshHook != nil {
-					uiRefreshHook()
-				}
-			}()
+			// 清除按钮: 只清未读, 不打开桌面(clearUnread 内部已刷新图标和卡片)
+			go clearUnread()
 			return 0
 		}
 		// 命中的消息行: 触发该通知的「查看」(QQ 打开对应聊天) + 清未读 + 切桌面
