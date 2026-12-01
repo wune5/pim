@@ -466,8 +466,15 @@ connect();
 
 
 def emit_action(nid, act):
-    """伪造通知守护进程的 ActionInvoked 信号, 等效用户点击通知的「查看」:
-    QQ 等 libnotify 客户端监听该信号打开对应窗口。"""
+    """触发通知的「查看」动作, 等效用户在 plasma 气泡/历史面板点击该按钮。
+
+    不能伪造 ActionInvoked 信号: DBus 的 sender 字段由 dbus-daemon 指派,
+    我们发出的信号 sender 是一次性连接名, QQ 等客户端按
+    "sender=org.freedesktop.Notifications" 过滤会直接丢弃(实测被忽略)。
+
+    改走 plasmashell 的内部控制接口 org.kde.NotificationManager.InvokeAction:
+    这是通知历史面板「查看」按钮调用的方法, ActionInvoked 由 plasmashell
+    (即通知守护进程本尊) 发出, sender 合法。历史里的过期通知也能触发。"""
     addr = _BUS_ADDR["addr"] or find_session_bus() or \
         os.environ.get("DBUS_SESSION_BUS_ADDRESS")
     if not addr:
@@ -475,14 +482,15 @@ def emit_action(nid, act):
         return False
     env = dict(os.environ, DBUS_SESSION_BUS_ADDRESS=addr)
     env.pop("LD_PRELOAD", None)  # 同 dbus_loop: 摘掉 selkies 钩子
-    cmd = ["dbus-send", "--session", "--type=signal",
+    cmd = ["dbus-send", "--session", "--print-reply",
+           "--dest=org.freedesktop.Notifications",
            "/org/freedesktop/Notifications",
-           "org.freedesktop.Notifications.ActionInvoked",
+           "org.kde.NotificationManager.InvokeAction",
            f"uint32:{nid}", f"string:{act}"]
     try:
         r = subprocess.run(cmd, capture_output=True, timeout=5, env=env)
         if r.returncode != 0:
-            print("click: dbus-send 失败:", r.stderr.decode(errors="replace"),
+            print("click: InvokeAction 失败:", r.stderr.decode(errors="replace"),
                   flush=True)
         return r.returncode == 0
     except Exception as e:
