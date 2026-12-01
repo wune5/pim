@@ -57,12 +57,12 @@ func winRun(onReady func()) {
 	wc.LpszClassName = uintptr(unsafe.Pointer(cls))
 	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
 
-	// 仅接收消息的隐藏窗口(不显示)
+	// 隐藏顶层窗口(从不 ShowWindow 所以不可见)。不能用 HWND_MESSAGE 的
+	// message-only 窗口: 它不能作为 TrackPopupMenu 的宿主(报 Invalid handle)
 	hwnd, _, _ := procCreateWindowExW.Call(0,
 		uintptr(unsafe.Pointer(cls)), 0, 0,
 		0, 0, 0, 0,
-		^uintptr(2), // HWND_MESSAGE
-		0, hinst, 0)
+		0, 0, hinst, 0)
 
 	tray.mu.Lock()
 	tray.hwnd = hwnd
@@ -88,12 +88,20 @@ func winRun(onReady func()) {
 	logf("tray exit")
 }
 
+// menuActive TrackPopupMenu 模态跟踪中(仅 UI 线程读写)。
+// 菜单从图标上方弹出, 与卡片锚点完全重叠, 期间任何 mousemove 都会重新弹卡
+// 置顶盖住菜单(表现为菜单一闪就没、卡片还挂着), 所以跟踪期间禁止弹卡
+var menuActive bool
+
 func trayWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 	switch msg {
 	case wmTray:
 		switch lp {
 		case wmMouseMove:
 			// 无延迟: 光标进入图标立即弹卡(替代 tooltip)
+			if menuActive {
+				return 0
+			}
 			card.mu.Lock()
 			vis := card.vis
 			card.mu.Unlock()
@@ -101,11 +109,18 @@ func trayWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 				cardShow(getCursor())
 			}
 		case wmLButtonUp:
+			if menuActive {
+				return 0
+			}
 			cardToggle()
 		case wmRButtonUp:
+			if menuActive {
+				return 0 // 菜单已开着, 右键交给菜单自身处理
+			}
 			// 卡片恰好占据菜单(TPM_BOTTOMALIGN 在光标上方)的弹出区域,
 			// 不先收起会盖住菜单, 看起来像"右键没反应"
 			cardHide()
+			logf("tray right-click, show menu")
 			showTrayMenu(hwnd)
 		}
 		return 0
@@ -236,11 +251,20 @@ func showTrayMenu(hwnd uintptr) {
 	tray.mu.Unlock()
 
 	pt := getCursor()
-	// 必须先设前台窗口, 否则点击外部无法正确关闭菜单(经典 Win32 坑)
+	// 必须先设前台窗口, 否则点击外部无法正确关闭菜单(经典 Win32 坑)。
+	// 刚点击托盘图标, 进程有前台权限, SetForegroundWindow 即可。
+	// 注意不能像 frontWindow 那样模拟 Alt 解锁: 异步 Alt 键会在菜单打开后
+	// 送达, 弹出菜单收到 Alt 会立即关闭(表现为一闪而过)
 	procSetForegroundWindow.Call(hwnd)
-	ret, _, _ := procTrackPopupMenu.Call(h,
-		0x0100|0x0020, // TPM_RETURNCMD|TPM_BOTTOMALIGN
-		uintptr(pt.X), uintptr(pt.Y), hwnd, 0, 0)
+	menuActive = true
+	ret, _, callErr := procTrackPopupMenu.Call(h,
+		0x0100|0x0020|0x0002, // TPM_RETURNCMD|TPM_BOTTOMALIGN|TPM_RIGHTBUTTON
+		uintptr(pt.X), uintptr(pt.Y),
+		0,    // nReserved
+		hwnd, // hWnd
+		0)
+	menuActive = false
+	logf("menu: items=%d ret=%d err=%v", len(tray.items), ret, callErr)
 	procPostMessageW.Call(hwnd, wmNull, 0, 0)
 	procDestroyMenu.Call(h)
 

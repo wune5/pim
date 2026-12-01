@@ -113,6 +113,7 @@ var (
 func init() {
 	focusReq = make(chan struct{}, 1)
 	focusRes = make(chan bool, 1)
+	tabCache.cache = make(map[uintptr]uintptr)
 	// findDesktop 托盘钩子: 投递请求即返回(容量 1, 连点去重), 由 focusWorker 异步执行
 	findDesktop = func() {
 		select {
@@ -167,6 +168,7 @@ func focusWorker() {
 
 // focusDesktop 三级策略, 命中返回 true(不做回退, 由调用方决定)
 func focusDesktop() bool {
+	t0 := time.Now()
 	wins := chromiumWindows()
 
 	// 1) 桌面页是活动标签: 窗口标题直接命中, 置前即可
@@ -177,23 +179,28 @@ func focusDesktop() bool {
 			return true
 		}
 	}
+	logf("focus: tier1 标题扫描 %v (%d 窗口)", time.Since(t0).Round(time.Millisecond), len(wins))
 
 	// 2) 桌面页被切到后台: MSAA 遍历标签条 accDoDefaultAction 切换
 	for _, h := range wins {
 		for try := 0; try < switchTries; try++ {
-			t, ok := msaaFindTab(h)
+			t, ok, built := msaaFindTab(h)
 			if ok {
 				cv := VARIANT{VT: vtI4} // CHILDID_SELF
 				if t.childID != 0 {
 					cv.Val = uintptr(uint32(t.childID))
 				}
+				t1 := time.Now()
 				hr := comcall(t.parent, accDoDefaultAct, childToPtr(&cv))
 				comcall(t.parent, 2 /*Release*/) // msaaFindTab 移交的引用
+				logf("focus: accDoDefaultAction %v hr=0x%x", time.Since(t1).Round(time.Millisecond), hr)
+				t2 := time.Now()
 				frontWindow(h)
-				logf("focus: MSAA 切标签 %q hwnd=0x%x try=%d hr=0x%x", t.name, h, try, hr)
+				logf("focus: frontWindow %v", time.Since(t2).Round(time.Millisecond))
+				logf("focus: MSAA 切标签 %q hwnd=0x%x try=%d", t.name, h, try)
 				return true
 			}
-			if len(msaaTabs(h)) > 0 {
+			if built {
 				break // 树已建但没有目标标签, 不必等重建
 			}
 			time.Sleep(switchRetryWait) // 树还没建好(懒建), 等待重试
@@ -273,63 +280,101 @@ type msaaTab struct {
 	name    string
 }
 
-// msaaTabs 全量收集标签(用于判断树是否已建)
+// msaaTabs 全量收集标签(仅测试/诊断用)
 func msaaTabs(hwnd uintptr) []msaaTab {
-	tabs, _, _ := findTabs(hwnd, maxWalkNodes, nil)
+	tabs, _, _, _ := findTabs(hwnd, maxWalkNodes, nil)
 	return tabs
 }
 
-// tabCache 已定位的标签条容器(PAGETABLIST 的 IAccessible 引用, 缓存持有)。
-// 命中一次后记住, 后续切换只枚举它的一层子节点(毫秒级), 避开全树遍历
-// ——全树遍历(含活动标签的整个网页内容树)是切换延迟的主要来源;
-// 树重建/结构变化导致失配时自动回退慢路径并重新缓存
+// tabCache 每个窗口的标签列表父容器(PAGETABLIST 所在层, IAccessible 引用)。
+// 多窗口时逐窗口缓存, 否则未缓存窗口每次点击都全树遍历(实测 ~1s/窗口)
 var tabCache struct {
-	mu      sync.Mutex
-	hwnd    uintptr
-	tablist uintptr
+	mu    sync.Mutex
+	cache map[uintptr]uintptr // hwnd -> 容器引用
 }
 
-func msaaFindTab(hwnd uintptr) (msaaTab, bool) {
+// treeDead 已确认无障碍树建不起来的窗口(Electron 小窗/隐藏窗口等),
+// 停车期内跳过全树遍历, 到期自动重试; 标题检查(tier1)不受影响
+var treeDead = struct {
+	mu      sync.Mutex
+	m       map[uintptr]time.Time
+	strikes map[uintptr]int
+}{m: make(map[uintptr]time.Time), strikes: make(map[uintptr]int)}
+
+const (
+	deadStrikes = 2                // 连续失败次数后停车
+	deadParkDur = 10 * time.Minute // 停车时长
+)
+
+func treeDeadParked(hwnd uintptr) bool {
+	treeDead.mu.Lock()
+	defer treeDead.mu.Unlock()
+	return time.Since(treeDead.m[hwnd]) < deadParkDur
+}
+
+func treeDeadMark(hwnd uintptr, built bool) {
+	treeDead.mu.Lock()
+	defer treeDead.mu.Unlock()
+	if built {
+		delete(treeDead.strikes, hwnd)
+		return
+	}
+	treeDead.strikes[hwnd]++
+	if treeDead.strikes[hwnd] >= deadStrikes {
+		treeDead.m[hwnd] = time.Now()
+		logf("tree dead hwnd=0x%x, park %v", hwnd, deadParkDur)
+	}
+}
+
+func msaaFindTab(hwnd uintptr) (msaaTab, bool, bool) {
+	if treeDeadParked(hwnd) {
+		return msaaTab{}, false, true // 停车窗口不重试不等待
+	}
 	tabCache.mu.Lock()
-	tl, ch := tabCache.tablist, tabCache.hwnd
+	tl := tabCache.cache[hwnd]
 	tabCache.mu.Unlock()
-	if tl != 0 && ch == hwnd {
+	if tl != 0 {
 		t1 := time.Now()
-		if t, ok := matchInTablist(tl); ok {
+		t, ok, healthy := matchInTablist(tl)
+		if ok {
 			logf("tab cache hit in %v", time.Since(t1).Round(time.Millisecond))
-			return t, true
+			return t, true, true
 		}
-		logf("tab cache enumerate failed in %v", time.Since(t1).Round(time.Millisecond))
+		if healthy {
+			// 缓存健康但该窗口没有目标标签: 直接跳过, 千万别重建(全树遍历 ~1s)
+			return msaaTab{}, false, true
+		}
+		logf("tab cache stale in %v, rebuild", time.Since(t1).Round(time.Millisecond))
 		// 缓存失配: 释放旧引用, 慢路径命中后重建
 		comcall(tl, 2 /*Release*/)
 		tabCache.mu.Lock()
-		tabCache.tablist = 0
+		delete(tabCache.cache, hwnd)
 		tabCache.mu.Unlock()
-		logf("tab cache miss, rebuild")
-	} else if tl == 0 {
-		logf("tab cache empty, full walk")
+	} else if !treeDeadParked(hwnd) {
+		logf("tab cache empty(hwnd=0x%x), full walk", hwnd)
 	}
-	_, t, ok := findTabs(hwnd, maxWalkNodes, tabMatch)
-	if ok {
-		cacheTablist(t, hwnd)
-	}
-	return t, ok
+	_, t, ok, built := findTabs(hwnd, maxWalkNodes, tabMatch)
+	treeDeadMark(hwnd, built)
+	cacheTablist(hwnd, t) // 命中与否都缓存容器(容器来自遍历捕获, 与命中无关)
+	return t, ok, built
 }
 
-// primeCache 启动时后台预取标签条缓存(只查找不切换), 让首次点击就快
+// primeCache 启动时后台预取各窗口的标签容器缓存(只查找不切换), 让首次点击就快
 func primeCache() {
-	for _, h := range chromiumWindows() {
-		if _, ok := msaaFindTab(h); ok {
-			logf("tab cache primed")
-			return
+	wins := chromiumWindows()
+	n := 0
+	for _, h := range wins {
+		if _, ok, _ := msaaFindTab(h); ok {
+			n++
 		}
 	}
+	logf("tab cache primed (%d/%d windows)", n, len(wins))
 }
 
-// cacheTablist 缓存标签列表的父容器引用。优先用遍历命中时捕获的直接父容器
+// cacheTablist 缓存窗口的标签列表父容器。优先用遍历时捕获的直接父容器
 // (walkAccTabs 已 AddRef, 权移交本函数), 回退 accParent / 简易子 parent;
 // 建成后校验枚举子节点可用, 失败记日志不留坏缓存
-func cacheTablist(t msaaTab, hwnd uintptr) {
+func cacheTablist(hwnd uintptr, t msaaTab) {
 	var tl uintptr
 	if walkContainer != 0 {
 		tl = walkContainer // 遍历时捕获并 AddRef, 引用移交缓存
@@ -337,7 +382,7 @@ func cacheTablist(t msaaTab, hwnd uintptr) {
 	} else if t.childID != 0 {
 		tl = t.parent // 简易子元素的 parent 就是容器
 		comcall(tl, 1 /*AddRef*/, 0)
-	} else {
+	} else if t.parent != 0 {
 		var pv VARIANT
 		comcall(t.parent, accParent, uintptr(unsafe.Pointer(&pv)))
 		if pv.VT == vtDispatch && pv.Val != 0 {
@@ -355,8 +400,8 @@ func cacheTablist(t msaaTab, hwnd uintptr) {
 		}
 	}
 	tabCache.mu.Lock()
-	old := tabCache.tablist
-	tabCache.hwnd, tabCache.tablist = hwnd, tl
+	old := tabCache.cache[hwnd]
+	tabCache.cache[hwnd] = tl
 	tabCache.mu.Unlock()
 	if old != 0 {
 		comcall(old, 2 /*Release*/)
@@ -364,24 +409,26 @@ func cacheTablist(t msaaTab, hwnd uintptr) {
 	if tl != 0 {
 		logf("tab cache built hwnd=0x%x", hwnd)
 	} else {
-		logf("tab cache build FAILED")
+		logf("tab cache build FAILED hwnd=0x%x", hwnd)
 	}
 }
 
-// matchInTablist 只枚举标签条容器的一层子节点匹配目标标签
-// (未命中时枚举到的引用自清; 命中时该标签的引用移交调用方)
-func matchInTablist(tablist uintptr) (msaaTab, bool) {
+// matchInTablist 只枚举标签条容器的一层子节点匹配目标标签。
+// healthy: 容器枚举成功且有标签子节点(缓存可继续用, 只是无目标)。
+// 未命中时枚举到的引用自清; 命中时该标签的引用移交调用方
+func matchInTablist(tablist uintptr) (t msaaTab, ok bool, healthy bool) {
 	var cnt int32
 	comcall(tablist, accChildCount, uintptr(unsafe.Pointer(&cnt)))
 	if cnt <= 0 {
-		return msaaTab{}, false
+		return msaaTab{}, false, false
 	}
 	vars := make([]VARIANT, cnt)
 	got := int32(0)
 	if hr, _, _ := procAccessibleChildren.Call(tablist, 0, uintptr(cnt),
 		uintptr(unsafe.Pointer(&vars[0])), uintptr(unsafe.Pointer(&got))); hr != 0 {
-		return msaaTab{}, false
+		return msaaTab{}, false, false
 	}
+	tabsSeen := 0
 	for i := int32(0); i < got; i++ {
 		v := vars[i]
 		switch v.VT {
@@ -389,9 +436,10 @@ func matchInTablist(tablist uintptr) (msaaTab, bool) {
 			child := v.Val
 			self := VARIANT{VT: vtI4}
 			if accRoleInt(child, self) == rolePageTab {
+				tabsSeen++
 				t := msaaTab{child, 0, accNameStr(child, self)}
 				if tabMatch(t.name) {
-					return t, true // 引用移交调用方
+					return t, true, true
 				}
 			}
 			comcall(child, 2 /*Release*/)
@@ -399,29 +447,58 @@ func matchInTablist(tablist uintptr) (msaaTab, bool) {
 			cid := int32(v.Val)
 			cv := VARIANT{VT: vtI4, Val: uintptr(uint32(cid))}
 			if accRoleInt(tablist, cv) == rolePageTab {
+				tabsSeen++
 				t := msaaTab{tablist, cid, accNameStr(tablist, cv)}
 				if tabMatch(t.name) {
 					comcall(tablist, 1 /*AddRef*/, 0) // 命中后引用移交调用方
-					return t, true
+					return t, true, true
 				}
 			}
 		}
 	}
-	return msaaTab{}, false
+	// 枚举成功且有标签 → 缓存健康, 只是该窗口没有目标标签
+	return msaaTab{}, false, tabsSeen > 0
 }
 
 // msaaKeepWarm 周期保活: 有缓存时枚举一次标签条(让 Edge 感知客户端存活,
 // 顺带保持标签名新鲜); 无缓存时浅层探测, 避免全树遍历烧 CPU
 func msaaKeepWarm() {
-	tabCache.mu.Lock()
-	tl := tabCache.tablist
-	tabCache.mu.Unlock()
-	if tl != 0 {
-		matchInTablist(tl)
-		return
+	wins := chromiumWindows()
+	live := make(map[uintptr]bool, len(wins))
+	for _, h := range wins {
+		live[h] = true
 	}
-	for _, h := range chromiumWindows() {
-		findTabs(h, warmBudget, nil) // 浅层走一小段即停
+	tabCache.mu.Lock()
+	for h := range tabCache.cache { // 清理已关闭窗口的缓存引用
+		if !live[h] {
+			comcall(tabCache.cache[h], 2 /*Release*/)
+			delete(tabCache.cache, h)
+		}
+	}
+	tabCache.mu.Unlock()
+	treeDead.mu.Lock()
+	for h := range treeDead.m {
+		if !live[h] {
+			delete(treeDead.m, h)
+			delete(treeDead.strikes, h)
+		}
+	}
+	treeDead.mu.Unlock()
+	for _, h := range wins {
+		if treeDeadParked(h) {
+			continue
+		}
+		tabCache.mu.Lock()
+		tl := tabCache.cache[h]
+		tabCache.mu.Unlock()
+		if tl != 0 {
+			matchInTablist(tl) // 枚举一次标签: 保活 + 保持标签名新鲜
+			continue
+		} // 无缓存: 浅层探测保树热; 顺路捕获到容器就建缓存
+		findTabs(h, warmBudget, nil)
+		if walkContainer != 0 {
+			cacheTablist(h, msaaTab{})
+		}
 	}
 }
 
@@ -430,19 +507,21 @@ const warmBudget = 200
 
 // findTabs 遍历 MSAA 树收集 PAGETAB(role=37)。
 // match != nil 时命中即停并返回该标签; 否则收集全部直到预算耗尽。
-func findTabs(hwnd uintptr, budget int, match func(string) bool) ([]msaaTab, msaaTab, bool) {
+// built: 无障碍树是否可访问(区分"树没建好要重试"和"树建好了但无目标标签")
+func findTabs(hwnd uintptr, budget int, match func(string) bool) ([]msaaTab, msaaTab, bool, bool) {
 	var pacc uintptr
 	hr, _, _ := procAccessibleObjectFromWindow.Call(hwnd, objidClient,
 		uintptr(unsafe.Pointer(&iidIAccessible)), uintptr(unsafe.Pointer(&pacc)))
 	if hr != 0 || pacc == 0 {
-		return nil, msaaTab{}, false
+		return nil, msaaTab{}, false, false
 	}
 	var tabs []msaaTab
 	var hit msaaTab
 	walkNodes = 0
 	walkContainer = 0
 	stopped := walkAccTabs(pacc, 0, &tabs, &hit, budget, match)
-	return tabs, hit, stopped && match != nil
+	// 提前终止也返回 stopped=true, 用 hit.parent 区分"命中"与"扫完标签条无目标"
+	return tabs, hit, stopped && hit.parent != 0, walkNodes > 0
 }
 
 var walkNodes int
@@ -471,6 +550,7 @@ func walkAccTabs(pacc uintptr, depth int, tabs *[]msaaTab, hit *msaaTab, budget 
 	if hr != 0 {
 		return false
 	}
+	foundTabHere := false
 	for i := int32(0); i < got; i++ {
 		v := vars[i]
 		switch v.VT {
@@ -479,14 +559,15 @@ func walkAccTabs(pacc uintptr, depth int, tabs *[]msaaTab, hit *msaaTab, budget 
 			self := VARIANT{VT: vtI4}
 			role := accRoleInt(child, self)
 			if role == rolePageTab {
+				// 捕获标签的父容器(任意标签都行, 供缓存; 命中与否无关)
+				if walkContainer == 0 {
+					if n := comcall(pacc, 1 /*AddRef*/, 0); n != 0 {
+						walkContainer = pacc
+					}
+				}
+				foundTabHere = true
 				t := msaaTab{child, 0, accNameStr(child, self)}
 				if match != nil && match(t.name) {
-					// 捕获命中标签的直接父容器(枚举其子节点即标签列表, 缓存用)
-					if walkContainer == 0 {
-						if n := comcall(pacc, 1 /*AddRef*/, 0); n != 0 {
-							walkContainer = pacc
-						}
-					}
 					*hit = t
 					return true
 				}
@@ -500,19 +581,25 @@ func walkAccTabs(pacc uintptr, depth int, tabs *[]msaaTab, hit *msaaTab, budget 
 			cv := VARIANT{VT: vtI4, Val: uintptr(uint32(cid))}
 			role := accRoleInt(pacc, cv)
 			if role == rolePageTab {
+				if walkContainer == 0 {
+					if n := comcall(pacc, 1 /*AddRef*/, 0); n != 0 {
+						walkContainer = pacc
+					}
+				}
+				foundTabHere = true
 				t := msaaTab{pacc, cid, accNameStr(pacc, cv)}
 				if match != nil && match(t.name) {
-					if walkContainer == 0 {
-						if n := comcall(pacc, 1 /*AddRef*/, 0); n != 0 {
-							walkContainer = pacc
-						}
-					}
 					*hit = t
 					return true
 				}
 				*tabs = append(*tabs, t)
 			}
 		}
+	}
+	// 标签条容器的子标签已扫完仍无目标 → 本窗口必无目标标签, 终止整树遍历
+	// (避免继续深挖活动标签的网页内容树, 那是重建遍历 ~1s 的来源)
+	if foundTabHere && walkContainer == pacc && match != nil {
+		return true
 	}
 	return false
 }
