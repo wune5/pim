@@ -40,6 +40,14 @@ NTFY_URL = os.environ.get("NTFY_URL", "").strip()   # 例: https://ntfy.sh/my-se
 MAX_KEEP = 200                                       # 页面保留的历史条数
 
 STRING_RE = re.compile(r'^\s*string "(.*)"\s*$')
+CALL_SERIAL_RE = re.compile(r'\bserial=(\d+)')
+REPLY_SERIAL_RE = re.compile(r'\breply_serial=(\d+)')
+
+# 等待 daemon 返回通知 id 的暂存区: serial -> (msg, 入队时间)
+_pending = {}
+_pending_lock = threading.Lock()
+# find_session_bus 的结果缓存, 伪造 ActionInvoked 时复用
+_BUS_ADDR = {"addr": None}
 
 
 def ensure_tls_cert(certdir: str):
@@ -91,9 +99,32 @@ relay = Relay()
 _last = {"key": "", "ts": 0.0}
 
 
-def handle_notify(strings):
+def pick_action(actions):
+    """Notify 参数里的 actions 是 [key1,label1,key2,label2,...] 形式,
+    挑「查看」对应 action key(伪造 ActionInvoked 时用)"""
+    keys = actions[0::2]
+    labels = actions[1::2]
+    for k, lb in zip(keys, labels):
+        if "查看" in lb:
+            return k
+    if "default" in keys:
+        return "default"
+    return keys[0] if keys else ""
+
+
+def flush_pending():
+    """冲掉等待通知 id 超时的条目(daemon 没回 id 也照常推送, 只是没法点查看)"""
+    now = time.time()
+    with _pending_lock:
+        stale = [k for k, (_, t0) in _pending.items() if now - t0 > 10]
+        for k in stale:
+            msg, _ = _pending.pop(k)
+            relay.push(msg)
+
+
+def handle_notify(strings, serial):
     # Notify 参数顺序: app_name, app_icon, summary, body (均为 string,
-    # 中间的 replaces_id 是 uint32, 在收集时被跳过)
+    # 中间的 replaces_id 是 uint32, 在收集时被跳过); body 之后是 actions 数组
     if len(strings) < 4:
         return
     app, summary, body = strings[0], strings[2], strings[3]
@@ -107,14 +138,19 @@ def handle_notify(strings):
     _last["key"] = key
     _last["ts"] = now
 
+    flush_pending()
     msg = {
         "app": app or "通知",
         "title": summary,
         "body": body,
         "ts": datetime.now().strftime("%m-%d %H:%M:%S"),
+        "act": pick_action(strings[4:]),
     }
-    relay.push(msg)
-    print(f"[{msg['ts']}] [{msg['app']}] {msg['title']}: {msg['body']}")
+    # 通知 id 要等 daemon 的 method return, 暂存等 id 后再推
+    with _pending_lock:
+        _pending[serial] = (msg, time.time())
+    print(f"[{msg['ts']}] [{msg['app']}] {msg['title']}: {msg['body']} "
+          f"(act={msg['act']!r}, 等 id serial={serial})", flush=True)
 
     if NTFY_URL:
         try:
@@ -178,28 +214,77 @@ def dbus_loop():
                 continue
             print("监听总线:", addr, flush=True)
             env = dict(os.environ, DBUS_SESSION_BUS_ADDRESS=addr)
+            # 关键: selkies 的 LD_PRELOAD interposer 钩子会让 dbus-monitor
+            # 收不到任何总线事件(实测 s6 环境下 monitor 完全失聪),
+            # 给子进程摘掉它; relay 自身不受影响
+            env.pop("LD_PRELOAD", None)
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                     stderr=subprocess.DEVNULL, text=True,
                                     errors="replace", env=env)
+            _BUS_ADDR["addr"] = addr
             collecting = False
             strings = []
+            call_serial = ""
+            awaiting = ""    # 等待 method return 的 serial
+            sig_state = 0    # 记录 daemon 的 ActionInvoked 信号(人工点查看时)
+            sig_id = ""
             for line in proc.stdout:
                 s = line.rstrip("\n")
                 if "member=Notify" in s and s.startswith("method call "):
                     collecting = True
                     strings = []
+                    m2 = CALL_SERIAL_RE.search(s)
+                    call_serial = m2.group(1) if m2 else ""
+                    continue
+                if collecting:
+                    st = s.strip()
+                    # hints 字典/超时字段 = actions 收集完毕的边界。
+                    # 注意 replaces_id 是调用里的 uint32(前 4 个 string 之前),
+                    # 不能作为边界, 只有凑够 4 个 string 后的类型行才算结束
+                    if st.startswith(("dict entry(", "variant")) or (
+                            len(strings) >= 4 and
+                            st.startswith(("int32", "uint32", "boolean"))):
+                        collecting = False
+                        handle_notify(strings, call_serial)
+                        strings = []
+                    else:
+                        m = STRING_RE.match(s)
+                        if m:
+                            strings.append(unescape(m.group(1)))
                     continue
                 if not collecting:
-                    continue
-                m = STRING_RE.match(s)
-                if m:
-                    strings.append(unescape(m.group(1)))
-                    if len(strings) == 4:
-                        # Notify 前 4 个 string 依次是:
-                        # app_name, app_icon, summary, body
-                        collecting = False
-                        handle_notify(strings)
-                        strings = []
+                    # daemon 的 method return: 从中拿通知 id
+                    if s.startswith("method return"):
+                        m2 = REPLY_SERIAL_RE.search(s)
+                        awaiting = m2.group(1) if m2 else ""
+                        continue
+                    if awaiting and s.strip().startswith("uint32"):
+                        try:
+                            nid = int(s.strip().split()[-1])
+                        except ValueError:
+                            nid = 0
+                        with _pending_lock:
+                            item = _pending.pop(awaiting, None)
+                        awaiting = ""
+                        if item is not None and nid > 0:
+                            msg = item[0]
+                            msg["nid"] = nid
+                            relay.push(msg)
+                            print(f"[{msg['ts']}] [{msg['app']}] {msg['title']}: "
+                                  f"{msg['body']} (id={nid})", flush=True)
+                        continue
+                    awaiting = ""
+                    # 人工在通知面板点「查看」: 记录 daemon 真实发的信号格式
+                    if s.startswith("signal") and "member=ActionInvoked" in s:
+                        sig_state = 1
+                        continue
+                    if sig_state == 1 and s.strip().startswith("uint32"):
+                        sig_id = s.strip().split()[-1]
+                        sig_state = 2
+                    elif sig_state == 2 and s.strip().startswith('string'):
+                        print(f"[ActionInvoked] 手动点击: id={sig_id} "
+                              f"key={s.strip()}", flush=True)
+                        sig_state = 0
         except Exception as e:
             print("dbus-monitor 异常:", e)
         print("3 秒后重连 dbus-monitor ...", flush=True)
@@ -380,6 +465,31 @@ connect();
 })();"""
 
 
+def emit_action(nid, act):
+    """伪造通知守护进程的 ActionInvoked 信号, 等效用户点击通知的「查看」:
+    QQ 等 libnotify 客户端监听该信号打开对应窗口。"""
+    addr = _BUS_ADDR["addr"] or find_session_bus() or \
+        os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+    if not addr:
+        print("click: 未找到会话总线", flush=True)
+        return False
+    env = dict(os.environ, DBUS_SESSION_BUS_ADDRESS=addr)
+    env.pop("LD_PRELOAD", None)  # 同 dbus_loop: 摘掉 selkies 钩子
+    cmd = ["dbus-send", "--session", "--type=signal",
+           "/org/freedesktop/Notifications",
+           "org.freedesktop.Notifications.ActionInvoked",
+           f"uint32:{nid}", f"string:{act}"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=5, env=env)
+        if r.returncode != 0:
+            print("click: dbus-send 失败:", r.stderr.decode(errors="replace"),
+                  flush=True)
+        return r.returncode == 0
+    except Exception as e:
+        print("click: 异常:", e, flush=True)
+        return False
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/events"):
@@ -431,6 +541,25 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(204)
             self.end_headers()
             print("历史已清空 (via POST %s)" % self.path, flush=True)
+        # 托盘点击消息行: 伪造通知的「查看」action, 让 QQ 打开对应聊天
+        elif self.path.startswith("/click"):
+            try:
+                ln = int(self.headers.get("Content-Length") or 0)
+                data = json.loads(self.rfile.read(ln).decode("utf-8") or "{}")
+                nid = int(data.get("nid") or 0)
+                act = str(data.get("act") or "default")
+                if nid <= 0:
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                ok = emit_action(nid, act)
+                print(f"click: ActionInvoked nid={nid} act={act!r} -> "
+                      f"{'ok' if ok else 'fail'}", flush=True)
+                self.send_response(204 if ok else 500)
+            except Exception as e:
+                print("click: 处理异常:", e, flush=True)
+                self.send_response(500)
+            self.end_headers()
         else:
             self.send_response(404)
             self.end_headers()

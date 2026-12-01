@@ -267,7 +267,17 @@ func cardWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 			}()
 			return 0
 		}
+		// 命中的消息行: 触发该通知的「查看」(QQ 打开对应聊天) + 清未读 + 切桌面
+		st.mu.Lock()
+		recent := append([]Message{}, st.recent...)
+		st.mu.Unlock()
+		clicked := Message{}
+		if row := (pt.Y - cardHeadH) / cardRowH; pt.Y >= cardHeadH &&
+			row >= 0 && row < int32(len(recent)) {
+			clicked = recent[row]
+		}
 		go func() {
+			notifyClick(clicked) // 先触发查看(QQ 开聊天窗), 再切桌面让用户看到
 			clearUnread()
 			openDesktop()
 		}()

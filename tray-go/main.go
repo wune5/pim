@@ -16,6 +16,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -93,6 +94,8 @@ type Message struct {
 	Title string `json:"title"`
 	Body  string `json:"body"`
 	TS    string `json:"ts"`
+	NID   uint64 `json:"nid"` // 通知 id(daemon 分配), 点消息行触发"查看"用
+	Act   string `json:"act"` // 通知 action key(如 default)
 }
 
 type stateT struct {
@@ -165,6 +168,31 @@ func clearUnread() {
 		resp.Body.Close()
 		logf("server history cleared: %d (in %v)", resp.StatusCode, time.Since(t0).Round(time.Millisecond))
 	}()
+}
+
+// notifyClick 请求 relay 伪造通知的 ActionInvoked 信号(等效点击 QQ 通知里的
+// 「查看」按钮), 让 docker 里的 QQ 直接打开该消息对应的聊天窗口。
+// 通知过期后客户端可能不再响应, 属预期行为(仅最新消息有效)。
+func notifyClick(m Message) {
+	if m.NID == 0 {
+		return
+	}
+	body, _ := json.Marshal(map[string]any{"nid": m.NID, "act": m.Act})
+	req, err := http.NewRequest(http.MethodPost, serverURL+"/notify/click", bytes.NewReader(body))
+	if err != nil {
+		logf("click req ERROR: %v", err)
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	c := *httpClient
+	c.Timeout = 5 * time.Second
+	resp, err := c.Do(req)
+	if err != nil {
+		logf("click server ERROR: %v", err)
+		return
+	}
+	resp.Body.Close()
+	logf("notify click id=%d act=%q -> %d", m.NID, m.Act, resp.StatusCode)
 }
 
 // ---------- 消息处理 ----------
