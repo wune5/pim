@@ -157,13 +157,21 @@ func applyPending() {
 	changed := false
 	if len(icon) > 4 {
 		tray.mu.Lock()
-		if tray.hIcon != 0 {
-			procDestroyIcon.Call(tray.hIcon)
+		h := pngToHIcon(icon)
+		if h != 0 {
+			// 创建成功才替换: 失败时保留旧图标并记日志,
+			// 否则 HIcon=0 的 NIM_MODIFY 会被 Windows 忽略, 托盘停留在旧图标
+			// (如带角标的版本), 状态已清但红点"卡"在任务栏上
+			if tray.hIcon != 0 {
+				procDestroyIcon.Call(tray.hIcon)
+			}
+			tray.hIcon = h
+			tray.nid.HIcon = h
+			changed = true
+		} else {
+			logf("tray: CreateIconFromResourceEx failed, keep old icon")
 		}
-		tray.hIcon = pngToHIcon(icon)
-		tray.nid.HIcon = tray.hIcon
 		tray.mu.Unlock()
-		changed = true
 	}
 	if tip != "" {
 		tray.mu.Lock()
