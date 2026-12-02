@@ -56,10 +56,13 @@ jobs:
           go-version: '1.24'
       - name: Build (universal binary)
         working-directory: tray-go
+        # systray 的 darwin 后端是 objc/cgo 实现, 必须 CGO_ENABLED=1。
+        # runner 是 arm64, 交叉编 amd64 时 Go 会自动关 CGO, 需显式开 + 用
+        # clang -arch 指定目标架构, 否则 setInternalLoop/nativeLoop 等符号全 undefined
         run: |
           mkdir -p ../dist
-          GOARCH=amd64 go build -ldflags "-s -w" -o ../dist/pim-tray-darwin-amd64 .
-          GOARCH=arm64 go build -ldflags "-s -w" -o ../dist/pim-tray-darwin-arm64 .
+          CGO_ENABLED=1 GOARCH=amd64 CC="clang -arch x86_64" go build -ldflags "-s -w" -o ../dist/pim-tray-darwin-amd64 .
+          CGO_ENABLED=1 GOARCH=arm64 CC="clang -arch arm64" go build -ldflags "-s -w" -o ../dist/pim-tray-darwin-arm64 .
           lipo -create ../dist/pim-tray-darwin-amd64 ../dist/pim-tray-darwin-arm64 -output ../dist/pim-tray-darwin-universal
           rm ../dist/pim-tray-darwin-amd64 ../dist/pim-tray-darwin-arm64
       - uses: actions/upload-artifact@v4
