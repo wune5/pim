@@ -105,9 +105,8 @@ const (
 // ---------- 托盘集成入口 ----------
 
 var (
-	focusReq  chan struct{} // 切换请求(容量 1, 连点去重)
-	focusRes  chan bool     // 切换结果(testFocus 同步等待用)
-	testFocus func() bool   // --focus 自测入口(仅 Windows)
+	focusReq chan struct{} // 切换请求(容量 1, 连点去重)
+	focusRes chan bool     // 切换结果(testFocus 同步等待用)
 )
 
 func init() {
